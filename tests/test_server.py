@@ -15,6 +15,12 @@ import unittest
 import urllib.error
 import urllib.request
 
+import faulthandler
+
+# kalau modul menggantung, cetak stack semua thread ke stderr setelah 60 detik
+faulthandler.enable()
+faulthandler.dump_traceback_later(60, exit=False)
+
 sys.path.insert(0, str(pathlib.Path(__file__).parent))
 import fixtures  # noqa: E402
 

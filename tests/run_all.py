@@ -79,7 +79,8 @@ def main() -> int:
         print("::endgroup::", flush=True)
         if code:
             failed.append(mod)
-            print(f"::error::{mod} gagal (exit {code}, {elapsed:.1f}s)", flush=True)
+            tail = "\n".join(out.strip().splitlines()[-18:])
+            print(f"::error title={mod} exit {code} ({elapsed:.1f}s)::{tail}", flush=True)
         else:
             print(f"[ok] {mod} ({elapsed:.1f}s)", flush=True)
 
