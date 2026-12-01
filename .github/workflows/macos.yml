@@ -4,6 +4,12 @@ name: macos
 # Dijalankan manual atau sekali seminggu.
 on:
   workflow_dispatch:
+  push:
+    paths:
+      - "tests/**"
+      - "scripts/**"
+      - "ui/**"
+      - ".github/workflows/macos.yml"
   schedule:
     - cron: "0 2 * * 1"   # Senin 02:00 UTC
 

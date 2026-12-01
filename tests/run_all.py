@@ -5,9 +5,17 @@ Skrip ini juga mengeluarkan anotasi GitHub (`::error::`) sehingga penyebabnya
 terlihat tanpa perlu membuka log.
 """
 
+import os
+import signal
 import subprocess
 import sys
 import time
+
+for _stream in (sys.stdout, sys.stderr):
+    try:
+        _stream.reconfigure(encoding="utf-8", errors="replace")
+    except Exception:  # noqa: BLE001
+        pass
 
 MODULES = [
     "test_syntax",
@@ -20,26 +28,46 @@ MODULES = [
 TIMEOUT = 120
 
 
+def kill_tree(proc: subprocess.Popen) -> None:
+    """Hentikan proses beserta anak-cucunya (server yang dijalankan test)."""
+    if proc.poll() is not None:
+        return
+    try:
+        if os.name == "nt":
+            subprocess.run(["taskkill", "/PID", str(proc.pid), "/T", "/F"],
+                           capture_output=True)
+        else:
+            os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+    except Exception:  # noqa: BLE001
+        proc.kill()
+
+
 def run_module(mod: str) -> tuple[int, str, float]:
     started = time.time()
     try:
-        r = subprocess.run(
-            [sys.executable, "-m", "unittest", "-v", mod],
+        proc = subprocess.Popen(
+            [sys.executable, "-u", "-m", "unittest", "-v", mod],
             cwd="tests",
-            timeout=TIMEOUT,
-            encoding="utf-8",
-            errors="replace",
+            stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
+            encoding="utf-8",
+            errors="replace",
+            start_new_session=(os.name != "nt"),
         )
-        return r.returncode, r.stdout, time.time() - started
-    except subprocess.TimeoutExpired as e:
-        partial = e.stdout or ""
-        if isinstance(partial, bytes):
-            partial = partial.decode("utf-8", "replace")
-        return 124, f"{partial}\n!! melebihi {TIMEOUT}s", time.time() - started
     except Exception as e:  # noqa: BLE001
         return 1, f"!! gagal menjalankan: {e!r}", time.time() - started
+
+    try:
+        out, _ = proc.communicate(timeout=TIMEOUT)
+        return proc.returncode or 0, out, time.time() - started
+    except subprocess.TimeoutExpired:
+        kill_tree(proc)
+        try:
+            out, _ = proc.communicate(timeout=15)
+        except subprocess.TimeoutExpired:
+            out = ""
+        return 124, f"{out}\n!! melebihi {TIMEOUT}s (proses dihentikan)", time.time() - started
 
 
 def main() -> int:
