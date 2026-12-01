@@ -1,71 +1,60 @@
-"""Server lokal: UI, API rapat, arsip, pengaturan, dan token akses."""
+"""Server lokal: UI, API rapat, arsip, pengaturan, dan token akses.
+
+Server dijalankan **di dalam proses test** (thread), bukan subprocess: tidak ada
+pipe/proses anak yang bisa menggantung di runner CI, dan shutdown-nya deterministik.
+"""
 
 import http.client
+import http.server
+import importlib.util
 import json
 import pathlib
 import shutil
-import os
-import pathlib
-import socket
-import subprocess
 import sys
-import tempfile
-import time
+import threading
 import unittest
 import urllib.error
 import urllib.request
-
-import faulthandler
-
-# kalau modul menggantung, cetak stack semua thread ke stderr setelah 60 detik
-faulthandler.enable()
-faulthandler.dump_traceback_later(60, exit=False)
 
 sys.path.insert(0, str(pathlib.Path(__file__).parent))
 import fixtures  # noqa: E402
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
-SERVER = ROOT / "scripts" / "server.py"
 MEETINGS = ROOT / ".data" / "meetings"
 MID = "ci_meeting"
 
 
-def free_port() -> int:
-    s = socket.socket()
-    s.bind(("127.0.0.1", 0))
-    port = s.getsockname()[1]
-    s.close()
-    return port
+def load_server_module():
+    spec = importlib.util.spec_from_file_location("dikte_server", ROOT / "scripts" / "server.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
 
 
-def wait_ready(port: int, timeout: float = 30.0) -> bool:
-    deadline = time.time() + timeout
-    while time.time() < deadline:
-        try:
-            urllib.request.urlopen(f"http://127.0.0.1:{port}/api/meetings", timeout=1).close()
-            return True
-        except urllib.error.HTTPError:
-            return True  # 401 = server hidup (mode token)
-        except Exception:  # noqa: BLE001
-            time.sleep(0.2)
-    return False
+SERVER_MODULE = load_server_module()
 
 
-def start(port: int, *extra: str) -> subprocess.Popen:
-    return subprocess.Popen(
-        [sys.executable, str(SERVER), "--port", str(port), *extra],
-        cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, encoding="utf-8", errors="replace",
-    )
+class RunningServer:
+    """ThreadingHTTPServer pada port acak, hidup selama context manager."""
 
+    def __init__(self, token: str = ""):
+        SERVER_MODULE.Handler.TOKEN = token
+        self.httpd = SERVER_MODULE.ThreadingHTTPServer(("127.0.0.1", 0), SERVER_MODULE.Handler)
+        self.port = self.httpd.server_address[1]
+        self.thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
+        self.thread.start()
 
-def stop(proc: subprocess.Popen) -> None:
-    proc.terminate()
-    try:
-        proc.wait(timeout=10)
-    except subprocess.TimeoutExpired:
-        proc.kill()
-    if proc.stdout:
-        proc.stdout.close()
+    def close(self) -> None:
+        self.httpd.shutdown()
+        self.httpd.server_close()
+        self.thread.join(timeout=5)
+        SERVER_MODULE.Handler.TOKEN = ""
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
 
 
 def get(port: int, path: str, cookie: str = "") -> tuple[int, bytes, dict]:
@@ -87,28 +76,28 @@ def post(port: int, path: str, payload: dict) -> tuple[int, bytes]:
         return r.status, r.read()
 
 
+def seed_meeting(meeting_id: str = MID) -> pathlib.Path:
+    base = MEETINGS / meeting_id
+    base.mkdir(parents=True, exist_ok=True)
+    (base / "meta.json").write_text(json.dumps(fixtures.meta(meeting_id)), encoding="utf-8")
+    (base / "facts.json").write_text(json.dumps(fixtures.FACTS), encoding="utf-8")
+    (base / "artifacts.json").write_text(json.dumps(fixtures.ARTIFACTS), encoding="utf-8")
+    (base / "transcript.json").write_text(json.dumps(fixtures.transcript()), encoding="utf-8")
+    (base / "speakers.json").write_text(json.dumps({"S1": "Indra"}), encoding="utf-8")
+    return base
+
+
 class ServerTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        base = MEETINGS / MID
-        base.mkdir(parents=True, exist_ok=True)
-        (base / "meta.json").write_text(json.dumps(fixtures.meta(MID)))
-        (base / "facts.json").write_text(json.dumps(fixtures.FACTS))
-        (base / "artifacts.json").write_text(json.dumps(fixtures.ARTIFACTS))
-        (base / "transcript.json").write_text(json.dumps(fixtures.transcript()))
-        (base / "speakers.json").write_text(json.dumps({"S1": "Indra"}))
-
-        cls.port = free_port()
-        cls.proc = start(cls.port)
-        if not wait_ready(cls.port):
-            out = cls.proc.stdout.read() if cls.proc.stdout else ""
-            stop(cls.proc)
-            raise RuntimeError(f"server tidak siap:\n{out}")
+        cls.base = seed_meeting(MID)
+        cls.server = RunningServer()
+        cls.port = cls.server.port
 
     @classmethod
     def tearDownClass(cls):
-        stop(cls.proc)
-        shutil.rmtree(MEETINGS / MID, ignore_errors=True)
+        cls.server.close()
+        shutil.rmtree(cls.base, ignore_errors=True)
 
     def test_index_served(self):
         status, body, headers = get(self.port, "/")
@@ -117,7 +106,7 @@ class ServerTest(unittest.TestCase):
         self.assertEqual(headers.get("Cache-Control"), "no-store")
 
     def test_static_assets(self):
-        for path in ["/app.js", "/style.css"]:
+        for path in ["/app.js", "/style.css", "/favicon.svg"]:
             with self.subTest(path=path):
                 status, body, _ = get(self.port, path)
                 self.assertEqual(status, 200)
@@ -142,10 +131,8 @@ class ServerTest(unittest.TestCase):
 
     def test_settings_never_leak_secret(self):
         _, body, _ = get(self.port, "/api/settings")
-        data = json.loads(body)
-        gem = data["gemini_api_key"]
+        gem = json.loads(body)["gemini_api_key"]
         self.assertIn("configured", gem)
-        self.assertIn("tail", gem)
         self.assertLessEqual(len(gem["tail"]), 4)
 
     def test_archive_roundtrip(self):
@@ -161,10 +148,7 @@ class ServerTest(unittest.TestCase):
         self.assertEqual(ctx.exception.code, 404)
 
     def test_delete_removes_meeting(self):
-        # rapat sementara agar rapat utama tidak terhapus
-        base = MEETINGS / "ci_temp"
-        base.mkdir(parents=True, exist_ok=True)
-        (base / "meta.json").write_text(json.dumps(fixtures.meta("ci_temp")))
+        base = seed_meeting("ci_temp")
         status, _ = post(self.port, "/api/delete", {"id": "ci_temp"})
         self.assertEqual(status, 200)
         self.assertFalse(base.exists())
@@ -173,37 +157,39 @@ class ServerTest(unittest.TestCase):
 class TokenTest(unittest.TestCase):
     TOKEN = "rahasia-ci"
 
-    def test_token_flow(self):
-        base = MEETINGS / MID
-        base.mkdir(parents=True, exist_ok=True)
-        (base / "meta.json").write_text(json.dumps(fixtures.meta(MID)))
-        port = free_port()
-        proc = start(port, "--token", self.TOKEN)
-        try:
-            self.assertTrue(wait_ready(port))
+    @classmethod
+    def setUpClass(cls):
+        cls.base = seed_meeting(MID)
+        cls.server = RunningServer(token=cls.TOKEN)
+        cls.port = cls.server.port
 
-            with self.assertRaises(urllib.error.HTTPError) as ctx:
-                get(port, "/api/meetings")
-            self.assertEqual(ctx.exception.code, 401)
+    @classmethod
+    def tearDownClass(cls):
+        cls.server.close()
+        shutil.rmtree(cls.base, ignore_errors=True)
 
-            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
-            conn.request("GET", f"/?token={self.TOKEN}")
-            resp = conn.getresponse()
-            self.assertEqual(resp.status, 302)
-            cookie = resp.getheader("Set-Cookie") or ""
-            conn.close()
-            self.assertIn("dikte_token=", cookie)
+    def test_token_required(self):
+        with self.assertRaises(urllib.error.HTTPError) as ctx:
+            get(self.port, "/api/meetings")
+        self.assertEqual(ctx.exception.code, 401)
 
-            status, body, _ = get(port, "/api/meetings", cookie="dikte_token=" + self.TOKEN)
-            self.assertEqual(status, 200)
-            self.assertIn(b"ci_meeting", body)
+    def test_token_cookie_flow(self):
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+        conn.request("GET", f"/?token={self.TOKEN}")
+        resp = conn.getresponse()
+        self.assertEqual(resp.status, 302)
+        cookie = resp.getheader("Set-Cookie") or ""
+        conn.close()
+        self.assertIn("dikte_token=", cookie)
 
-            with self.assertRaises(urllib.error.HTTPError) as ctx:
-                get(port, "/api/meetings", cookie="dikte_token=salah")
-            self.assertEqual(ctx.exception.code, 401)
-        finally:
-            stop(proc)
-            shutil.rmtree(base, ignore_errors=True)
+        status, body, _ = get(self.port, "/api/meetings", cookie="dikte_token=" + self.TOKEN)
+        self.assertEqual(status, 200)
+        self.assertIn(b"ci_meeting", body)
+
+    def test_wrong_token_rejected(self):
+        with self.assertRaises(urllib.error.HTTPError) as ctx:
+            get(self.port, "/api/meetings", cookie="dikte_token=salah")
+        self.assertEqual(ctx.exception.code, 401)
 
 
 if __name__ == "__main__":
